@@ -108,7 +108,11 @@ def _seed_blocks(blocks: List[ConfigBlock], vrf: str) -> List[int]:
             continue
 
         if header.lower().startswith("interface"):
-            if re.search(rf'\b(?:vrf\s+forwarding|tunnel\s+vrf)\s+{vrf_re}\b',
+            # Ownership is 'vrf forwarding' only. 'tunnel vrf' names the VRF
+            # used to resolve the tunnel's outer destination, which is a
+            # transport relationship, not ownership — treating it as ownership
+            # makes a front-door VRF appear to own every tunnel on the box.
+            if re.search(rf'\bvrf\s+forwarding\s+{vrf_re}\b',
                          block.text, re.IGNORECASE):
                 seeds.append(position)
                 continue
@@ -122,6 +126,35 @@ def _seed_blocks(blocks: List[ConfigBlock], vrf: str) -> List[int]:
             continue
 
     return seeds
+
+
+def _transport_map(blocks: List[ConfigBlock]) -> Dict[str, Set[str]]:
+    """Map an owning VRF to the VRFs its interfaces use for tunnel transport.
+
+    ``tunnel vrf`` on an interface that is itself ``vrf forwarding`` elsewhere
+    describes a front-door topology: the tunnel lives in the partner VRF but
+    its outer destination is resolved in the underlay VRF.
+    """
+    transport: Dict[str, Set[str]] = {}
+    for block in blocks:
+        if not block.starts_with("interface"):
+            continue
+        owner = re.search(r'\bvrf\s+forwarding\s+(\S+)', block.text, re.IGNORECASE)
+        carrier = re.search(r'\btunnel\s+vrf\s+(\S+)', block.text, re.IGNORECASE)
+        if owner and carrier and owner.group(1) != carrier.group(1):
+            transport.setdefault(owner.group(1), set()).add(carrier.group(1))
+    return transport
+
+
+def _global_table_tunnels(blocks: List[ConfigBlock]) -> List[str]:
+    """Tunnel interfaces that belong to no VRF at all."""
+    orphans: List[str] = []
+    for block in blocks:
+        if not block.starts_with("interface Tunnel"):
+            continue
+        if not re.search(r'\bvrf\s+forwarding\s+\S+', block.text, re.IGNORECASE):
+            orphans.append(block.header.split()[-1])
+    return orphans
 
 
 def _bgp_address_family(blocks: List[ConfigBlock], vrf: str) -> List[ConfigBlock]:
@@ -149,6 +182,8 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
     blocks = parse_blocks(config)
     definitions = _index_definitions(blocks)
     vrfs = discover_vrfs(config)
+    transport = _transport_map(blocks)
+    orphan_tunnels = _global_table_tunnels(blocks)
 
     owned: Dict[str, Set[int]] = {}
     object_owners: Dict[Tuple[str, str], Set[str]] = {}
@@ -217,6 +252,13 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
                     f"— left unrenamed to avoid breaking them."
                 )
 
+        carries = sorted(owner for owner, carriers in transport.items() if vrf in carriers)
+        if carries:
+            warnings.append(
+                f"{len(carries)} VRF(s) use '{vrf}' as tunnel transport "
+                f"(tunnel vrf). Their tunnels are owned by them, not by '{vrf}'."
+            )
+
         slices.append(VrfSlice(
             vrf_name=vrf,
             peer_name=extract_peer_name(vrf, config),
@@ -224,6 +266,8 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
             line_numbers=sorted(set(line_numbers)),
             referenced=referenced,
             warnings=warnings,
+            transport_vrfs=transport.get(vrf, set()),
+            carries=carries,
         ))
 
     claimed = {n for s in slices for n in s.line_numbers}
@@ -232,3 +276,8 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
     global_config = "\n".join(global_lines)
 
     return slices, shared, global_config
+
+
+def global_table_tunnels(config: str) -> List[str]:
+    """Tunnel interfaces that belong to no VRF, and so appear in no slice."""
+    return _global_table_tunnels(parse_blocks(config))

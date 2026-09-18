@@ -30,7 +30,7 @@ from .models import (
     WholeConfigResult,
 )
 from .renaming import apply_renames, unique_name
-from .slicing import slice_by_vrf
+from .slicing import slice_by_vrf, global_table_tunnels
 
 
 def _name(conventions: NamingConventions, case_style: CaseStyle, *parts: str) -> str:
@@ -254,6 +254,14 @@ def standardize_whole_config(
         # Per-slice warnings about shared objects are reported once, centrally.
         whole.warnings.extend(
             w for w in piece.warnings if "is also used by" not in w
+        )
+
+    orphans = global_table_tunnels(config)
+    if orphans:
+        shown = ", ".join(orphans[:6]) + (" ..." if len(orphans) > 6 else "")
+        whole.warnings.append(
+            f"{len(orphans)} tunnel interface(s) are in the global routing table "
+            f"(no 'vrf forwarding') and so appear in no VRF slice: {shown}"
         )
 
     if shared and not rename_shared:

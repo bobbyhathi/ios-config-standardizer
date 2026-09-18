@@ -64,13 +64,26 @@ class SharedObject:
 
 @dataclass
 class VrfSlice:
-    """The portion of a router config belonging to one VRF."""
+    """The portion of a router config belonging to one VRF.
+
+    Ownership is decided by ``vrf forwarding`` on an interface, not by
+    ``tunnel vrf``. The latter names the VRF in which the tunnel's *outer*
+    destination is resolved — a front-door or underlay VRF — and a tunnel
+    routinely sits in one VRF while transiting another.
+    """
     vrf_name: str
     peer_name: str
     config: str
     line_numbers: List[int] = field(default_factory=list)
     referenced: Dict[str, Set[str]] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    transport_vrfs: Set[str] = field(default_factory=set)
+    carries: List[str] = field(default_factory=list)
+
+    @property
+    def is_front_door(self) -> bool:
+        """True when other VRFs use this one as tunnel transport."""
+        return bool(self.carries)
 
     @property
     def line_count(self) -> int:

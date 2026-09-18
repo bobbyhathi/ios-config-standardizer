@@ -177,3 +177,56 @@ def test_empty_config_is_handled():
     result = standardize_config("", NamingConventions())
     assert result.replacements == []
     assert result.warnings
+
+
+# ---- front-door / transport VRF topology ------------------------------
+#
+# Regression tests for a real-world shape: a partner tunnel sits in its own
+# VRF (vrf forwarding) but resolves its outer destination in a shared
+# underlay VRF (tunnel vrf). Treating the latter as ownership made the
+# front-door VRF appear to own every tunnel's crypto chain on the box.
+
+def test_transport_vrf_does_not_own_partner_tunnels(front_door_config):
+    slices, shared, _ = slice_by_vrf(front_door_config)
+    transit = next(s for s in slices if s.vrf_name == "VTI-TRANSIT")
+    assert "NORTHWIND-IPSEC-PROFILE" not in transit.config
+    assert "CONTOSO-IPSEC-PROFILE" not in transit.config
+    assert transit.referenced.get("IPSec Profile", set()) == set()
+
+
+def test_crypto_chain_belongs_to_the_owning_vrf(front_door_config):
+    slices, _, _ = slice_by_vrf(front_door_config)
+    northwind = next(s for s in slices if s.vrf_name == "EXTRANET-NORTHWIND")
+    assert northwind.referenced["IPSec Profile"] == {"NORTHWIND-IPSEC-PROFILE"}
+    assert northwind.referenced["IKEv2 Keyring"] == {"NORTHWIND-VTI"}
+    assert northwind.referenced["Transform Set"] == {"NORTHWIND-TRANSFORM"}
+
+
+def test_front_door_vrf_is_identified(front_door_config):
+    slices, _, _ = slice_by_vrf(front_door_config)
+    transit = next(s for s in slices if s.vrf_name == "VTI-TRANSIT")
+    assert transit.is_front_door
+    assert sorted(transit.carries) == ["EXTRANET-CONTOSO", "EXTRANET-NORTHWIND"]
+
+
+def test_owning_vrf_records_its_transport(front_door_config):
+    slices, _, _ = slice_by_vrf(front_door_config)
+    northwind = next(s for s in slices if s.vrf_name == "EXTRANET-NORTHWIND")
+    assert northwind.transport_vrfs == {"VTI-TRANSIT"}
+    assert not northwind.is_front_door
+
+
+def test_transport_topology_produces_no_false_sharing(front_door_config):
+    _slices, shared, _ = slice_by_vrf(front_door_config)
+    crypto_kinds = {"IKEv2 Keyring", "IKEv2 Profile", "IPSec Profile", "Transform Set"}
+    assert [s for s in shared if s.kind in crypto_kinds] == []
+
+
+def test_global_table_tunnels_are_reported(front_door_config):
+    from iosstd.slicing import global_table_tunnels
+    assert global_table_tunnels(front_door_config) == ["Tunnel999"]
+
+
+def test_whole_config_warns_about_global_table_tunnels(front_door_config):
+    whole = standardize_whole_config(front_door_config, NamingConventions(org="ACME"))
+    assert any("global routing table" in w for w in whole.warnings)

@@ -19,6 +19,9 @@ dist/
 .vscode/
 .idea/
 
+# Local test material - real device configs
+review_issues/
+
 # Tool-generated skill symlinks into .venv
 .claude/
 .agents/
