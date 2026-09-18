@@ -1,0 +1,146 @@
+# IOS Config Standardizer
+
+Rename the objects in a Cisco IOS configuration — prefix-lists, route-maps, ACLs,
+NAT pools and the IPSec/IKEv2 chain — to a consistent convention, across every
+VRF on the router, in one pass.
+
+The point of difference is that names are chosen from what an object **does**,
+not from what it is currently called. A prefix-list applied inbound from an
+external BGP peer describes routes arriving from that partner, so it is named
+that way regardless of whether someone called it `nw-in-filter`, `CONT_IMPORT`
+or `pl-temp-2`.
+
+```
+fabrikam-remote          ->  PL-FABRIKAM-TO-ACME      filters routes arriving from the partner
+fab-out                  ->  RM-ACME-TO-FABRIKAM-OUT  applied outbound on external peer 10.201.0.2
+lsw-fab-in               ->  RM-ACME-TO-FABRIKAM-INT-IN  applied inbound on internal peer 172.16.201.2
+fabrikam-translated      ->  PL-NAT-ACME-TO-FABRIKAM  translated addresses: internal-in and external-out sets differ
+```
+
+Every rename carries the reason it was chosen, so the output is reviewable
+rather than something you have to take on trust.
+
+## What it does
+
+- **Whole-config input.** Hand it a full router configuration. It discovers
+  every VRF and cuts the config into per-VRF slices by walking references
+  outwards — VRF definition, interfaces, BGP address-family, static routes and
+  NAT, then the route-maps, prefix-lists, ACLs and the whole crypto chain those
+  reach.
+- **Shared-object safety.** Objects reachable from more than one VRF are
+  reported and left alone. Renaming a prefix-list to suit one partner silently
+  changes the other VRFs that use it; the tool refuses by default and tells you
+  what it skipped.
+- **Semantic direction.** BGP neighbours are classified as internal or external
+  from their descriptions and applied route-maps, which is what lets the tool
+  name objects by direction and peer type.
+- **NAT inference.** When the prefixes received from a partner differ from the
+  prefixes advertised internally, addresses are being translated somewhere. The
+  affected lists get a NAT component in their name.
+- **Configurable everything.** No organisation name, site code or internal
+  terminology is hardcoded. Set `org` and the prefixes; the scheme follows.
+
+## Install
+
+```bash
+git clone <your-fork> && cd ios-config-standardizer
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[ui,dev]"
+```
+
+## Use
+
+Inspect what is in a config before changing anything:
+
+```bash
+iosstd inspect examples/multi_vrf_router.cfg
+```
+
+Preview renames without writing:
+
+```bash
+iosstd standardise router.cfg --org ACME --dry-run --verbose
+```
+
+Write out one standardised config per VRF, plus a CSV and JSON report:
+
+```bash
+iosstd standardise router.cfg --org ACME --out ./standardised --diff --zip
+```
+
+Or use the UI:
+
+```bash
+streamlit run app/streamlit_app.py
+```
+
+As a library:
+
+```python
+from iosstd import standardize_whole_config, NamingConventions
+
+whole = standardize_whole_config(open("router.cfg").read(),
+                                 NamingConventions(org="ACME"))
+for vrf, result in whole.results.items():
+    print(vrf, len(result.replacements), "renames")
+```
+
+## Naming scheme
+
+Names are assembled from a prefix, the organisation code, the partner name and
+a direction:
+
+| Object | Pattern | Example |
+|---|---|---|
+| Prefix-list, inbound | `PL-<PARTNER>-TO-<ORG>` | `PL-FABRIKAM-TO-ACME` |
+| Prefix-list, outbound | `PL-<ORG>-TO-<PARTNER>` | `PL-ACME-TO-FABRIKAM` |
+| Prefix-list, translated | `PL-NAT-…` | `PL-NAT-ACME-TO-FABRIKAM` |
+| Route-map, external in | `RM-<PARTNER>-TO-<ORG>-IN` | `RM-FABRIKAM-TO-ACME-IN` |
+| Route-map, internal in | `RM-<ORG>-TO-<PARTNER>-INT-IN` | `RM-ACME-TO-FABRIKAM-INT-IN` |
+| IKEv2 keyring | `IKE2-KEY-<PARTNER>` | `IKE2-KEY-FABRIKAM` |
+| IPSec profile | `IPSEC-PROF-<PARTNER>` | `IPSEC-PROF-FABRIKAM` |
+
+Every component is a field on `NamingConventions`, settable in the UI, on the
+CLI with `--conventions conventions.json`, or in code.
+
+## Architecture
+
+```
+src/iosstd/
+  blocks.py        indentation-aware IOS block parser
+  discovery.py     read-only analysis: VRFs, BGP peers, prefix-list usage
+  slicing.py       whole config -> per-VRF slices + shared-object detection
+  standardize.py   the naming engine (pure functions, no UI dependency)
+  renaming.py      boundary-safe rename application
+  conventions.py   all configurable naming, in one place
+  exporters.py     CSV / JSON / YAML / diff / zip
+  cli.py           command-line entry point
+app/streamlit_app.py
+```
+
+The engine has no Streamlit or file-IO dependency, which is what makes it
+testable and lets the same code back both the UI and the CLI.
+
+## Tests
+
+```bash
+pytest
+```
+
+Fixtures are entirely synthetic — fictional partners (Northwind, Contoso,
+Fabrikam) and documentation-range addressing from RFC 5737 and RFC 1918. No
+real configuration is included, and `.gitignore` refuses `*.cfg` outside
+`examples/`.
+
+## Limitations
+
+- IOS and IOS-XE syntax. IOS-XR and NX-OS are not parsed.
+- VRF names themselves are only case-normalised, not restructured.
+- The crypto chain is followed through `tunnel protection` → IPSec profile →
+  transform-set / IKEv2 profile → keyring. Crypto maps (the older, non-VTI
+  style) are not yet traced.
+- NAT inference is a heuristic based on differing prefix sets. Review the diff.
+
+## Licence
+
+MIT.

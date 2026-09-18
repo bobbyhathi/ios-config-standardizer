@@ -1,0 +1,234 @@
+"""Slice a whole router configuration into per-VRF configurations.
+
+The original tool accepted one VRF's configuration at a time, which meant
+hand-cutting a router config before every run. This module does that cut
+automatically, and — importantly — reports objects that more than one VRF
+depends on, because renaming a shared object to suit one VRF silently breaks
+the others.
+
+The approach is a reachability walk. Each VRF seeds a working set (its
+definition, its interfaces, its BGP address-family, its static and NAT
+entries); references are followed outwards to route-maps, prefix-lists, ACLs
+and the crypto chain until nothing new is found.
+"""
+from __future__ import annotations
+
+import re
+from typing import Dict, List, Set, Tuple
+
+from .blocks import ConfigBlock, parse_blocks, iter_subsections
+from .discovery import discover_vrfs, extract_peer_name
+from .models import SharedObject, VrfSlice
+
+# Reference patterns: kind -> regexes whose first group names a referenced object.
+REFERENCE_PATTERNS: Dict[str, Tuple[str, ...]] = {
+    "Route Map": (
+        r'\bneighbor\s+\S+\s+route-map\s+(\S+)\s+(?:in|out)\b',
+        r'\bip\s+nat\s+inside\s+source\s+route-map\s+(\S+)',
+        r'\bredistribute\s+\S+(?:\s+\S+)*?\s+route-map\s+(\S+)',
+        r'\bip\s+policy\s+route-map\s+(\S+)',
+    ),
+    "Prefix List": (
+        r'\bmatch\s+ip\s+address\s+prefix-list\s+([^\n]+)',
+        r'\bneighbor\s+\S+\s+prefix-list\s+(\S+)\s+(?:in|out)\b',
+    ),
+    "Extended ACL": (
+        r'\bip\s+nat\s+inside\s+source\s+list\s+(\S+)',
+        r'\bmatch\s+ip\s+address\s+(?!prefix-list)(\S+)',
+        r'\baccess-group\s+(\S+)\s+(?:in|out)\b',
+    ),
+    "NAT Pool": (
+        r'\bip\s+nat\s+inside\s+source\s+(?:list|route-map)\s+\S+\s+pool\s+(\S+)',
+    ),
+    "IPSec Profile": (
+        r'\btunnel\s+protection\s+ipsec\s+profile\s+(\S+)',
+    ),
+    "IKEv2 Profile": (
+        r'\bset\s+ikev2-profile\s+(\S+)',
+    ),
+    "Transform Set": (
+        r'\bset\s+transform-set\s+(\S+)',
+    ),
+    "IKEv2 Keyring": (
+        r'\bkeyring\s+local\s+(\S+)',
+    ),
+}
+
+# Definition patterns: kind -> regex matching the block header that defines it.
+DEFINITION_PATTERNS: Dict[str, str] = {
+    "Route Map": r'^route-map\s+(\S+)\s+(?:permit|deny)',
+    "Prefix List": r'^ip\s+prefix-list\s+(\S+)\s',
+    "Extended ACL": r'^ip\s+access-list\s+extended\s+(\S+)',
+    "NAT Pool": r'^ip\s+nat\s+pool\s+(\S+)',
+    "IPSec Profile": r'^crypto\s+ipsec\s+profile\s+(\S+)',
+    "IKEv2 Profile": r'^crypto\s+ikev2\s+profile\s+(\S+)',
+    "Transform Set": r'^crypto\s+ipsec\s+transform-set\s+(\S+)',
+    "IKEv2 Keyring": r'^crypto\s+ikev2\s+keyring\s+(\S+)',
+}
+
+
+def _index_definitions(blocks: List[ConfigBlock]) -> Dict[Tuple[str, str], List[int]]:
+    """Map ``(kind, name)`` to the indices of the blocks that define it."""
+    index: Dict[Tuple[str, str], List[int]] = {}
+    for position, block in enumerate(blocks):
+        for kind, pattern in DEFINITION_PATTERNS.items():
+            match = re.match(pattern, block.header, re.IGNORECASE)
+            if match:
+                index.setdefault((kind, match.group(1)), []).append(position)
+    return index
+
+
+def _extract_references(text: str) -> Dict[str, Set[str]]:
+    """Find every object this text refers to, grouped by kind."""
+    refs: Dict[str, Set[str]] = {}
+    for kind, patterns in REFERENCE_PATTERNS.items():
+        found: Set[str] = set()
+        for pattern in patterns:
+            for match in re.findall(pattern, text, re.IGNORECASE):
+                value = match if isinstance(match, str) else match[0]
+                # A match line can name several prefix-lists at once.
+                for token in value.split():
+                    if token and not token.isdigit() or kind == "Extended ACL":
+                        found.add(token)
+        if found:
+            refs[kind] = found
+    return refs
+
+
+def _seed_blocks(blocks: List[ConfigBlock], vrf: str) -> List[int]:
+    """Blocks that belong to a VRF outright, before following references."""
+    vrf_re = re.escape(vrf)
+    seeds: List[int] = []
+
+    for position, block in enumerate(blocks):
+        header = block.header
+
+        if re.match(rf'^(?:vrf\s+definition|ip\s+vrf)\s+{vrf_re}\s*$', header, re.IGNORECASE):
+            seeds.append(position)
+            continue
+
+        if header.lower().startswith("interface"):
+            if re.search(rf'\b(?:vrf\s+forwarding|tunnel\s+vrf)\s+{vrf_re}\b',
+                         block.text, re.IGNORECASE):
+                seeds.append(position)
+                continue
+
+        if re.match(rf'^ip\s+route\s+vrf\s+{vrf_re}\b', header, re.IGNORECASE):
+            seeds.append(position)
+            continue
+
+        if re.search(rf'^ip\s+nat\s+inside\s+source\b.*\bvrf\s+{vrf_re}\b', header, re.IGNORECASE):
+            seeds.append(position)
+            continue
+
+    return seeds
+
+
+def _bgp_address_family(blocks: List[ConfigBlock], vrf: str) -> List[ConfigBlock]:
+    """The ``address-family ipv4 vrf <vrf>`` sections of any BGP process."""
+    sections: List[ConfigBlock] = []
+    for block in blocks:
+        if not block.starts_with("router bgp"):
+            continue
+        for sub in iter_subsections(block, "address-family"):
+            if re.match(rf'^address-family\s+ipv[46]\s+vrf\s+{re.escape(vrf)}\s*$',
+                        sub.header, re.IGNORECASE):
+                sections.append(sub)
+    return sections
+
+
+def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlice], List[SharedObject], str]:
+    """Cut a whole router config into one configuration per VRF.
+
+    Returns ``(slices, shared_objects, global_config)``.
+
+    ``shared_objects`` lists objects reachable from more than one VRF. The
+    standardisation engine refuses to rename these by default, because the new
+    name would only be correct for one of the VRFs using it.
+    """
+    blocks = parse_blocks(config)
+    definitions = _index_definitions(blocks)
+    vrfs = discover_vrfs(config)
+
+    owned: Dict[str, Set[int]] = {}
+    object_owners: Dict[Tuple[str, str], Set[str]] = {}
+    extra_sections: Dict[str, List[ConfigBlock]] = {}
+
+    for vrf in vrfs:
+        collected: Set[int] = set(_seed_blocks(blocks, vrf))
+        sections = _bgp_address_family(blocks, vrf)
+        extra_sections[vrf] = sections
+
+        # Walk references outwards until the set stops growing.
+        pending = "\n".join(blocks[i].text for i in collected)
+        pending += "\n" + "\n".join(s.text for s in sections)
+        seen_refs: Set[Tuple[str, str]] = set()
+
+        while pending:
+            new_text: List[str] = []
+            for kind, names in _extract_references(pending).items():
+                for name in names:
+                    key = (kind, name)
+                    if key in seen_refs:
+                        continue
+                    seen_refs.add(key)
+                    object_owners.setdefault(key, set()).add(vrf)
+                    for position in definitions.get(key, []):
+                        if position not in collected:
+                            collected.add(position)
+                            new_text.append(blocks[position].text)
+            pending = "\n".join(new_text)
+
+        owned[vrf] = collected
+
+    shared: List[SharedObject] = [
+        SharedObject(name=name, kind=kind, vrfs=sorted(owners))
+        for (kind, name), owners in sorted(object_owners.items())
+        if len(owners) > 1
+    ]
+    shared_keys = {(s.kind, s.name) for s in shared}
+
+    slices: List[VrfSlice] = []
+    for vrf in vrfs:
+        positions = sorted(owned[vrf])
+        parts: List[str] = []
+        line_numbers: List[int] = []
+
+        for position in positions:
+            parts.append(blocks[position].text)
+            line_numbers.extend(blocks[position].line_numbers)
+        for section in extra_sections.get(vrf, []):
+            parts.append(f"router bgp\n{section.text}")
+            line_numbers.extend(section.line_numbers)
+
+        referenced: Dict[str, Set[str]] = {}
+        for (kind, name), owners in object_owners.items():
+            if vrf in owners:
+                referenced.setdefault(kind, set()).add(name)
+
+        warnings: List[str] = []
+        if not positions:
+            warnings.append(f"No configuration blocks found for VRF '{vrf}'.")
+        for kind, name in sorted(shared_keys):
+            if vrf in object_owners.get((kind, name), set()):
+                others = [v for v in object_owners[(kind, name)] if v != vrf]
+                warnings.append(
+                    f"{kind} '{name}' is also used by {', '.join(sorted(others))} "
+                    f"— left unrenamed to avoid breaking them."
+                )
+
+        slices.append(VrfSlice(
+            vrf_name=vrf,
+            peer_name=extract_peer_name(vrf, config),
+            config="\n!\n".join(parts),
+            line_numbers=sorted(set(line_numbers)),
+            referenced=referenced,
+            warnings=warnings,
+        ))
+
+    claimed = {n for s in slices for n in s.line_numbers}
+    global_lines = [line for number, line in enumerate(config.splitlines())
+                    if number not in claimed]
+    global_config = "\n".join(global_lines)
+
+    return slices, shared, global_config

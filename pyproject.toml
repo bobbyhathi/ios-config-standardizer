@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ios-config-standardizer"
+version = "0.1.0"
+description = "Standardise Cisco IOS object naming across every VRF in a router configuration"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+ui = ["streamlit>=1.30", "pyyaml>=6.0"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+iosstd = "iosstd.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
