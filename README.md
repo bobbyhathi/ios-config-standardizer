@@ -43,7 +43,7 @@ rather than something you have to take on trust.
 ## Install
 
 ```bash
-git clone <your-fork> && cd ios-config-standardizer
+git clone git clone https://github.com/bobbyhathi/ios-config-standardizer.git && cd ios-config-standardizer
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[ui,dev]"
 ```
