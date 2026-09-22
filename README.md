@@ -43,12 +43,8 @@ rather than something you have to take on trust.
 ## Install
 
 ```bash
-<<<<<<< HEAD
-git clone git clone https://github.com/bobbyhathi/ios-config-standardizer.git && cd ios-config-standardizer
-=======
 git clone https://github.com/bobbyhathi/ios-config-standardizer.git
 cd ios-config-standardizer
->>>>>>> 1918eae (README: real clone URL in Install)
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[ui,dev]"
 ```
