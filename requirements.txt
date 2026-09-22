@@ -1,0 +1,13 @@
+# Streamlit Community Cloud installs from this file.
+#
+# It exists because Cloud hands a bare pyproject.toml to Poetry, and Poetry
+# refuses to resolve a project whose python constraint is wider than a
+# dependency's: streamlit needs >=3.10, so ">=3.9" here failed the build with
+# "For streamlit, a possible solution would be to set the `python` property
+# to >=3.10". A requirements.txt takes the pip path instead, and pins what the
+# app actually needs to run.
+#
+# Local development still uses pyproject.toml:
+#   pip install -e ".[ui,dev]"
+streamlit>=1.30
+pyyaml>=6.0
