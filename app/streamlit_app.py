@@ -18,6 +18,35 @@ from iosstd.exporters import diff_stats, to_csv, to_json, to_zip, unified_diff  
 
 st.set_page_config(page_title="IOS Config Standardizer", page_icon="🔧", layout="wide")
 
+EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
+
+# One line each on what makes the file interesting. A sample config is only
+# useful as a demo if you know what you are meant to notice in it.
+EXAMPLE_BLURBS = {
+    "multi_vrf_router.cfg": "Three VRFs with partner peerings — the ordinary case.",
+    "nat_vrf_router.cfg": "A VRF doing NAT, inferred by comparing the prefix lists.",
+    "front_door_router.cfg": "A front-door VRF carrying other VRFs’ tunnels — the case "
+                             "that makes shared-object detection hard.",
+}
+
+
+def example_configs() -> dict[str, Path]:
+    """The synthetic configs that ship with the tool.
+
+    Read from disk rather than listed in code, so dropping a new one into
+    examples/ is all it takes. A hosted deployment has no filesystem anyone
+    can browse, so without this the empty state pointed at a folder the
+    visitor had no way to reach.
+    """
+    if not EXAMPLES_DIR.is_dir():
+        return {}
+    found = {path.name: path for path in sorted(EXAMPLES_DIR.glob("*.cfg"))}
+    # Ordinary case first: whoever clicks without reading wants the one that
+    # shows the tool doing its everyday job, not the awkward edge case.
+    order = ["multi_vrf_router.cfg", "nat_vrf_router.cfg", "front_door_router.cfg"]
+    ranked = sorted(found, key=lambda n: (order.index(n) if n in order else len(order), n))
+    return {n: found[n] for n in ranked}
+
 
 def sidebar_conventions() -> tuple[NamingConventions, str, bool]:
     st.sidebar.header("Naming conventions")
@@ -70,15 +99,41 @@ def main() -> None:
         "Configuration files", type=["cfg", "txt", "conf", "log"], accept_multiple_files=True,
         help="A full router config, or a single VRF's config — both work.",
     )
-    if not uploads:
-        st.info("Upload a configuration to begin. The `examples/` folder has two synthetic ones.")
+
+    samples = example_configs()
+
+    # (name, text) pairs whatever the source, so everything below this point
+    # is indifferent to whether it is looking at an upload or a sample.
+    documents: list[tuple[str, str]] = []
+
+    if uploads:
+        st.session_state.pop("sample", None)
+        documents = [(u.name, u.read().decode("utf-8", errors="replace")) for u in uploads]
+    elif samples:
+        st.caption("No config to hand? Try one of the synthetic ones that ship with the tool.")
+        picker, button = st.columns([4, 1])
+        choice = picker.selectbox(
+            "Sample configuration",
+            list(samples),
+            format_func=lambda n: f"{n} — {EXAMPLE_BLURBS.get(n, '')}".rstrip(" —"),
+            label_visibility="collapsed",
+        )
+        button.button(
+            "Load sample",
+            on_click=lambda: st.session_state.update(sample=choice),
+        )
+        loaded = st.session_state.get("sample")
+        if loaded in samples:
+            documents = [(loaded, samples[loaded].read_text(encoding="utf-8", errors="replace"))]
+
+    if not documents:
+        st.info("Upload a configuration to begin, or load one of the samples above.")
         return
 
-    for upload in uploads:
-        source = upload.read().decode("utf-8", errors="replace")
+    for name, source in documents:
         whole = standardize_whole_config(source, conventions, case_style, rename_shared)
 
-        st.header(upload.name)
+        st.header(name)
 
         columns = st.columns(4)
         columns[0].metric("VRFs", len(whole.results))
@@ -128,7 +183,7 @@ def main() -> None:
 
                 st.download_button(
                     f"Download {vrf}.cfg", result.config, file_name=f"{vrf}.cfg",
-                    key=f"dl-{upload.name}-{vrf}",
+                    key=f"dl-{name}-{vrf}",
                 )
 
         st.divider()
@@ -136,13 +191,13 @@ def main() -> None:
         all_replacements = [r for res in whole.results.values() for r in res.replacements]
         exports[0].download_button(
             "replacements.csv", to_csv(all_replacements),
-            file_name=f"{Path(upload.name).stem}-replacements.csv", key=f"csv-{upload.name}")
+            file_name=f"{Path(name).stem}-replacements.csv", key=f"csv-{name}")
         exports[1].download_button(
             "report.json", to_json(whole),
-            file_name=f"{Path(upload.name).stem}-report.json", key=f"json-{upload.name}")
+            file_name=f"{Path(name).stem}-report.json", key=f"json-{name}")
         exports[2].download_button(
-            "Everything (.zip)", to_zip(whole, Path(upload.name).stem),
-            file_name=f"{Path(upload.name).stem}-standardised.zip", key=f"zip-{upload.name}")
+            "Everything (.zip)", to_zip(whole, Path(name).stem),
+            file_name=f"{Path(name).stem}-standardised.zip", key=f"zip-{name}")
 
 
 if __name__ == "__main__":
