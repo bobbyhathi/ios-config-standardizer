@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+
+if TYPE_CHECKING:
+    from .redact import Redaction
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,26 @@ class VrfSlice:
 
 
 @dataclass
+class ChangeScript:
+    """IOS commands that move a live router from the old names to the new.
+
+    IOS has no rename. Each object is copied under its new name, everything
+    that pointed at the old name is pointed at the new one, and the old
+    object is removed, in that order, so nothing ever refers to an object
+    that does not exist.
+    """
+    vrf: str
+    text: str
+    disruptive: List[str] = field(default_factory=list)   # steps that drop traffic
+    notes: List[str] = field(default_factory=list)        # things to do or check by hand
+
+    @property
+    def has_changes(self) -> bool:
+        return any(line.strip() and not line.lstrip().startswith("!")
+                   for line in self.text.splitlines())
+
+
+@dataclass
 class StandardizeResult:
     config: str
     replacements: List[Replacement] = field(default_factory=list)
@@ -100,10 +123,17 @@ class StandardizeResult:
     nat_detected: bool = False
     warnings: List[str] = field(default_factory=list)
     skipped_shared: List[SharedObject] = field(default_factory=list)
+    change_script: Optional[ChangeScript] = None
 
     @property
     def rename_map(self) -> Dict[str, str]:
+        """``{original: new}``. Where two kinds share a name, use typed_rename_map."""
         return {r.original: r.new for r in self.replacements}
+
+    @property
+    def typed_rename_map(self) -> Dict[Tuple[str, str], str]:
+        """``{(kind, original): new}``."""
+        return {(r.kind, r.original): r.new for r in self.replacements}
 
     def by_kind(self) -> Dict[str, List[Replacement]]:
         out: Dict[str, List[Replacement]] = {}
@@ -120,6 +150,7 @@ class WholeConfigResult:
     shared_objects: List[SharedObject] = field(default_factory=list)
     global_config: str = ""
     warnings: List[str] = field(default_factory=list)
+    redactions: List["Redaction"] = field(default_factory=list)   # secrets removed from the input
 
     @property
     def vrf_names(self) -> List[str]:

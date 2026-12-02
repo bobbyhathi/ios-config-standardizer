@@ -39,6 +39,10 @@ def to_json(whole: WholeConfigResult) -> str:
                 },
                 "replacements": replacements_to_rows(result.replacements),
                 "warnings": result.warnings,
+                "change_script": {
+                    "disruptive": result.change_script.disruptive,
+                    "notes": result.change_script.notes,
+                } if result.change_script else None,
             }
             for vrf, result in whole.results.items()
         ],
@@ -46,6 +50,8 @@ def to_json(whole: WholeConfigResult) -> str:
             {"name": s.name, "kind": s.kind, "vrfs": s.vrfs} for s in whole.shared_objects
         ],
         "warnings": whole.warnings,
+        # Where secrets were and what they were; never the values.
+        "redactions": [{"line": r.line, "what": r.what} for r in whole.redactions],
     }
     return json.dumps(payload, indent=2)
 
@@ -88,6 +94,8 @@ def to_zip(whole: WholeConfigResult, source_name: str = "router") -> bytes:
         for vrf, result in whole.results.items():
             safe = vrf.replace("/", "_")
             archive.writestr(f"{source_name}/{safe}.cfg", result.config)
+            if result.change_script and result.change_script.has_changes:
+                archive.writestr(f"{source_name}/{safe}-change.txt", result.change_script.text)
         archive.writestr(f"{source_name}/replacements.csv",
                          to_csv([r for res in whole.results.values() for r in res.replacements]))
         archive.writestr(f"{source_name}/report.json", to_json(whole))

@@ -11,7 +11,7 @@ and driven from a CLI as easily as from the UI.
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from .conventions import NamingConventions, DEFAULT_CONVENTIONS, CaseStyle
 from .discovery import (
@@ -29,8 +29,19 @@ from .models import (
     StandardizeResult,
     WholeConfigResult,
 )
+from .changes import build_change_script
+from .redact import redact_secrets
 from .renaming import apply_renames, unique_name
 from .slicing import slice_by_vrf, global_table_tunnels
+
+
+# A protected object: (kind, name), or a bare name meaning every kind.
+ProtectedKey = Union[str, Tuple[str, str]]
+
+
+def existing_names(config: str) -> Dict[str, Set[str]]:
+    """Every object name in the config, by kind: names a rename must not reuse."""
+    return {kind: set(names) for kind, names in inventory_objects(config).items()}
 
 
 def _name(conventions: NamingConventions, case_style: CaseStyle, *parts: str) -> str:
@@ -43,14 +54,28 @@ def standardize_config(
     case_style: CaseStyle = "upper",
     vrf_name: Optional[str] = None,
     peer_name: Optional[str] = None,
-    protected: Optional[Set[str]] = None,
+    protected: Optional[Set[ProtectedKey]] = None,
+    taken: Optional[Dict[str, Set[str]]] = None,
+    assigned: Optional[Dict[Tuple[str, str], str]] = None,
 ) -> StandardizeResult:
     """Standardise the object names in a single VRF's configuration.
 
-    ``protected`` names are reported but never renamed — used for objects that
-    other VRFs also depend on.
+    ``protected`` objects, as ``(kind, name)`` or a bare name meaning every
+    kind, are reported but never renamed: used for objects that other VRFs
+    also depend on.
+
+    ``taken`` and ``assigned`` let several calls share one namespace, which is
+    what a router has. ``taken`` maps a kind to the names already in use; new
+    names are added to it, so two VRFs cannot both be given the same name.
+    ``assigned`` maps ``(kind, original)`` to the name an earlier call chose,
+    so an object renamed in one VRF keeps that name in the next. Both are
+    updated in place. Left out, they start from this config alone.
     """
     protected = protected or set()
+    if taken is None:
+        taken = existing_names(config)
+    if assigned is None:
+        assigned = {}
     peers = classify_bgp_peers(config, conventions)
 
     if vrf_name is None:
@@ -74,31 +99,47 @@ def standardize_config(
     peer = conventions.cased(peer_name or vrf_name, case_style)
     to_org = conventions.cased(conventions.to_org(), case_style)
     from_org = conventions.cased(conventions.from_org(), case_style)
-    renames: Dict[str, str] = {}
-    taken: Set[str] = set()
+    renames: Dict[Tuple[str, str], str] = {}
+
+    def renamed(kind: str) -> Set[str]:
+        return {name for k, name in renames if k == kind}
 
     def record(original: str, new: str, kind: str, reason: str) -> None:
-        if original in protected:
+        key = (kind, original)
+        if key in protected or original in protected:
             return
-        if original in renames or original == new:
+        if key in renames:
             return
-        new = unique_name(new, taken)
-        renames[original] = new
-        taken.add(new)
+        if key in assigned:
+            # Renamed already, in another VRF that shares it: keep that name,
+            # or the VRFs would disagree about what the object is called.
+            new, reason = assigned[key], f"{reason}; name already chosen in another VRF"
+        elif original == new:
+            return
+        else:
+            new = unique_name(new, taken.setdefault(kind, set()) - {original})
+        if new == original:
+            return
+        renames[key] = new
+        assigned[key] = new
+        taken.setdefault(kind, set()).add(new)
         result.replacements.append(
             Replacement(original=original, new=new, kind=kind, reason=reason, vrf=vrf_name)
         )
 
     # -- 1. Default-route prefix-lists ---------------------------------
-    default_name = _name(conventions, case_style,
-                         conventions.prefix_list_prefix, conventions.default_route_component)
+    # The partner is part of the name. Without it, every VRF's default-route
+    # list got the same name, and on one router those would merge into a
+    # single list carrying every VRF's entries.
+    default_name = _name(conventions, case_style, conventions.prefix_list_prefix,
+                         peer, conventions.default_route_component)
     for pl in sorted(find_default_route_lists(config)):
         record(pl, default_name, "Prefix List", "permits 0.0.0.0/0")
 
     # -- 2. Directional analysis ---------------------------------------
     usage = analyse_prefix_list_usage(config, conventions, peers)
     contents = prefix_list_contents(config, usage.all)
-    already = set(renames)
+    already = renamed("Prefix List")
 
     # A default-route list carries 0.0.0.0/0 on every peering it touches, so
     # including it in the comparison below would flag NAT on every VRF. It is
@@ -137,10 +178,10 @@ def standardize_config(
                    "translated addresses: internal-in and external-out sets differ")
 
     # -- 4. Remaining prefix-lists by direction ------------------------
-    for pl in sorted(inbound - set(renames)):
+    for pl in sorted(inbound - renamed("Prefix List")):
         record(pl, _name(conventions, case_style, conventions.prefix_list_prefix, peer, to_org),
                "Prefix List", "filters routes arriving from the partner")
-    for pl in sorted(outbound - set(renames)):
+    for pl in sorted(outbound - renamed("Prefix List")):
         record(pl, _name(conventions, case_style, conventions.prefix_list_prefix, from_org, peer),
                "Prefix List", "filters routes advertised to the partner")
 
@@ -154,7 +195,7 @@ def standardize_config(
     for route_map in sorted(set(re.findall(r'^route-map\s+(\S+)\s+(?:permit|deny)',
                                            config, re.IGNORECASE | re.MULTILINE))
                             | set(applied)):
-        if route_map in renames:
+        if ("Route Map", route_map) in renames:
             continue
         uses = applied.get(route_map)
         if uses:
@@ -209,16 +250,12 @@ def standardize_config(
 
     result.config = apply_renames(config, renames)
     result.skipped_shared = [
-        SharedObject(name=n, kind="", vrfs=[]) for n in sorted(protected & set(objects_flat(objects)))
+        SharedObject(name=name, kind=kind, vrfs=[])
+        for kind, names in sorted(objects.items())
+        for name in sorted(names)
+        if (kind, name) in protected or name in protected
     ]
     return result
-
-
-def objects_flat(objects: Dict[str, Set[str]]) -> Set[str]:
-    out: Set[str] = set()
-    for names in objects.values():
-        out |= names
-    return out
 
 
 def standardize_whole_config(
@@ -226,20 +263,37 @@ def standardize_whole_config(
     conventions: NamingConventions = DEFAULT_CONVENTIONS,
     case_style: CaseStyle = "upper",
     rename_shared: bool = False,
+    redact: bool = False,
 ) -> WholeConfigResult:
     """Standardise every VRF in a complete router configuration.
 
     Objects reachable from more than one VRF are left alone unless
     ``rename_shared`` is set, since a name that suits one VRF is wrong for the
     others that share it.
+
+    With ``redact``, secrets are removed before anything else happens, so no
+    output carries them; ``redactions`` on the result says what was removed.
+
+    Each VRF's result carries a ``change_script``: the IOS commands that make
+    its renames on a live router.
     """
+    redactions = []
+    if redact:
+        config, redactions = redact_secrets(config)
+
     slices, shared, global_config = slice_by_vrf(config)
-    protected = set() if rename_shared else {s.name for s in shared}
+    protected: Set[ProtectedKey] = set() if rename_shared else {(s.kind, s.name) for s in shared}
+
+    # One namespace for the whole router: a name given in one VRF is taken
+    # for every other, and an object shared between VRFs gets one name.
+    taken = existing_names(config)
+    assigned: Dict[Tuple[str, str], str] = {}
 
     whole = WholeConfigResult(
         slices=slices,
         shared_objects=shared,
         global_config=global_config,
+        redactions=redactions,
     )
 
     for piece in slices:
@@ -250,11 +304,15 @@ def standardize_whole_config(
             vrf_name=piece.vrf_name,
             peer_name=piece.peer_name,
             protected=protected,
+            taken=taken,
+            assigned=assigned,
         )
         # Per-slice warnings about shared objects are reported once, centrally.
         whole.warnings.extend(
             w for w in piece.warnings if "is also used by" not in w
         )
+
+    _attach_change_scripts(whole, config)
 
     orphans = global_table_tunnels(config)
     if orphans:
@@ -273,3 +331,39 @@ def standardize_whole_config(
             whole.warnings.insert(1, f"  {item.describe()}")
 
     return whole
+
+
+def _attach_change_scripts(whole: WholeConfigResult, config: str) -> None:
+    """Give every VRF result the commands that make its renames on the router.
+
+    An object renamed in several VRFs (only with ``rename_shared``) is created
+    by the first of them and removed by the last, so running the scripts in
+    order never removes an object a later VRF still points at.
+    """
+    first: Dict[Tuple[str, str], str] = {}
+    last: Dict[Tuple[str, str], str] = {}
+    for piece in whole.slices:
+        for key in whole.results[piece.vrf_name].typed_rename_map:
+            first.setdefault(key, piece.vrf_name)
+            last[key] = piece.vrf_name
+
+    for piece in whole.slices:
+        vrf = piece.vrf_name
+        renames = whole.results[vrf].typed_rename_map
+        notes = []
+        for key in sorted(renames):
+            kind, name = key
+            if kind == "VRF":
+                continue
+            if first[key] != vrf:
+                notes.append(f"{kind} '{name}' is created by the script for VRF {first[key]}; "
+                             f"run that one first.")
+            if last[key] != vrf:
+                notes.append(f"{kind} '{name}' is removed by the script for VRF {last[key]}, "
+                             f"once every VRF that uses it has moved to the new name.")
+        whole.results[vrf].change_script = build_change_script(
+            config, vrf, piece.line_numbers, renames,
+            create={k for k in renames if first.get(k) == vrf},
+            remove={k for k in renames if last.get(k) == vrf},
+            notes=notes,
+        )

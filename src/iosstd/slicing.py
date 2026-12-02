@@ -98,6 +98,10 @@ def _extract_references(text: str) -> Dict[str, Set[str]]:
 def _seed_blocks(blocks: List[ConfigBlock], vrf: str) -> List[int]:
     """Blocks that belong to a VRF outright, before following references."""
     vrf_re = re.escape(vrf)
+    # IOS names may contain hyphens, which \b treats as a word break: with
+    # \b, VRF 'CUST' would also claim every line naming 'CUST-B'. A name
+    # ends only where neither a word character nor a hyphen follows.
+    end = r'(?![\w-])'
     seeds: List[int] = []
 
     for position, block in enumerate(blocks):
@@ -112,16 +116,16 @@ def _seed_blocks(blocks: List[ConfigBlock], vrf: str) -> List[int]:
             # used to resolve the tunnel's outer destination, which is a
             # transport relationship, not ownership — treating it as ownership
             # makes a front-door VRF appear to own every tunnel on the box.
-            if re.search(rf'\bvrf\s+forwarding\s+{vrf_re}\b',
+            if re.search(rf'\bvrf\s+forwarding\s+{vrf_re}{end}',
                          block.text, re.IGNORECASE):
                 seeds.append(position)
                 continue
 
-        if re.match(rf'^ip\s+route\s+vrf\s+{vrf_re}\b', header, re.IGNORECASE):
+        if re.match(rf'^ip\s+route\s+vrf\s+{vrf_re}{end}', header, re.IGNORECASE):
             seeds.append(position)
             continue
 
-        if re.search(rf'^ip\s+nat\s+inside\s+source\b.*\bvrf\s+{vrf_re}\b', header, re.IGNORECASE):
+        if re.search(rf'^ip\s+nat\s+inside\s+source\b.*\bvrf\s+{vrf_re}{end}', header, re.IGNORECASE):
             seeds.append(position)
             continue
 
