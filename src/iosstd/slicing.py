@@ -237,9 +237,18 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
         parts: List[str] = []
         line_numbers: List[int] = []
 
+        # Blocks that sat on consecutive lines in the original (the entries
+        # of one prefix-list, a run of static routes) stay together; a '!'
+        # goes only where the original had a gap between them.
+        previous_end = None
         for position in positions:
-            parts.append(blocks[position].text)
-            line_numbers.extend(blocks[position].line_numbers)
+            block = blocks[position]
+            if parts and previous_end is not None and block.line_numbers[0] == previous_end + 1:
+                parts[-1] += "\n" + block.text
+            else:
+                parts.append(block.text)
+            previous_end = block.line_numbers[-1]
+            line_numbers.extend(block.line_numbers)
         # One block per BGP process, under its real header: the IPv4 and
         # IPv6 address-families of one VRF share a process and a header.
         by_process: Dict[str, List[ConfigBlock]] = {}
