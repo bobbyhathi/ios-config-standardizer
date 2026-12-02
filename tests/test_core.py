@@ -367,3 +367,18 @@ def test_ipv4_and_ipv6_families_share_one_process_header():
     text = slices[0].config
     assert text.count("router bgp 65000") == 1
     assert text.index("address-family ipv4 vrf RED") < text.index("address-family ipv6 vrf RED")
+
+
+def test_entries_of_one_prefix_list_stay_together(multi_vrf_config):
+    # In the original the two entries are on consecutive lines, with no '!'
+    # between them; the slice keeps it that way.
+    slices, _, _ = slice_by_vrf(multi_vrf_config)
+    northwind = slices[0].config
+    assert ("ip prefix-list northwind-networks seq 5 permit 203.0.113.0/26\n"
+            "ip prefix-list northwind-networks seq 10 permit 203.0.113.64/26") in northwind
+
+
+def test_a_bang_in_the_original_is_kept_between_blocks(multi_vrf_config):
+    slices, _, _ = slice_by_vrf(multi_vrf_config)
+    northwind = slices[0].config
+    assert "permit 0.0.0.0/0\n!\nip prefix-list northwind-networks" in northwind
