@@ -161,16 +161,20 @@ def _global_table_tunnels(blocks: List[ConfigBlock]) -> List[str]:
     return orphans
 
 
-def _bgp_address_family(blocks: List[ConfigBlock], vrf: str) -> List[ConfigBlock]:
-    """The ``address-family ipv4 vrf <vrf>`` sections of any BGP process."""
-    sections: List[ConfigBlock] = []
+def _bgp_address_family(blocks: List[ConfigBlock], vrf: str) -> List[Tuple[str, ConfigBlock]]:
+    """The ``address-family ipv4 vrf <vrf>`` sections of any BGP process.
+
+    Each comes with its process's header line, e.g. ``router bgp 65000``:
+    without the AS number the section is not valid IOS.
+    """
+    sections: List[Tuple[str, ConfigBlock]] = []
     for block in blocks:
         if not block.starts_with("router bgp"):
             continue
         for sub in iter_subsections(block, "address-family"):
             if re.match(rf'^address-family\s+ipv[46]\s+vrf\s+{re.escape(vrf)}\s*$',
                         sub.header, re.IGNORECASE):
-                sections.append(sub)
+                sections.append((block.lines[0].rstrip(), sub))
     return sections
 
 
@@ -191,7 +195,7 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
 
     owned: Dict[str, Set[int]] = {}
     object_owners: Dict[Tuple[str, str], Set[str]] = {}
-    extra_sections: Dict[str, List[ConfigBlock]] = {}
+    extra_sections: Dict[str, List[Tuple[str, ConfigBlock]]] = {}
 
     for vrf in vrfs:
         collected: Set[int] = set(_seed_blocks(blocks, vrf))
@@ -200,7 +204,7 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
 
         # Walk references outwards until the set stops growing.
         pending = "\n".join(blocks[i].text for i in collected)
-        pending += "\n" + "\n".join(s.text for s in sections)
+        pending += "\n" + "\n".join(s.text for _, s in sections)
         seen_refs: Set[Tuple[str, str]] = set()
 
         while pending:
@@ -236,9 +240,15 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
         for position in positions:
             parts.append(blocks[position].text)
             line_numbers.extend(blocks[position].line_numbers)
-        for section in extra_sections.get(vrf, []):
-            parts.append(f"router bgp\n{section.text}")
-            line_numbers.extend(section.line_numbers)
+        # One block per BGP process, under its real header: the IPv4 and
+        # IPv6 address-families of one VRF share a process and a header.
+        by_process: Dict[str, List[ConfigBlock]] = {}
+        for header, section in extra_sections.get(vrf, []):
+            by_process.setdefault(header, []).append(section)
+        for header, sections in by_process.items():
+            parts.append(header + "\n" + "\n !\n".join(s.text for s in sections))
+            for section in sections:
+                line_numbers.extend(section.line_numbers)
 
         referenced: Dict[str, Set[str]] = {}
         for (kind, name), owners in object_owners.items():
