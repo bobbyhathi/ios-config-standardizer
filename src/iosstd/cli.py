@@ -46,16 +46,23 @@ def cmd_standardise(args: argparse.Namespace) -> int:
         conventions=_conventions(args),
         case_style=args.case,
         rename_shared=args.rename_shared,
+        redact=args.redact,
     )
 
+    if whole.redactions:
+        print(f"removed {len(whole.redactions)} secret(s) from the input before processing",
+              file=sys.stderr)
     for warning in whole.warnings:
         print(f"warning: {warning}", file=sys.stderr)
 
     if args.dry_run:
         for vrf, result in whole.results.items():
             print(f"\n=== {vrf} ({len(result.replacements)} renames) ===")
+            # The type goes first: IOS names are per type, so the same
+            # original name can appear twice, once for each type.
+            width = max((len(r.kind) for r in result.replacements), default=0)
             for replacement in result.replacements:
-                print(f"  {replacement.original}  ->  {replacement.new}")
+                print(f"  {replacement.kind:<{width}}  {replacement.original}  ->  {replacement.new}")
                 if args.verbose:
                     print(f"      {replacement.reason}")
         return 0
@@ -67,6 +74,13 @@ def cmd_standardise(args: argparse.Namespace) -> int:
         target = out / f"{vrf.replace('/', '_')}.cfg"
         target.write_text(result.config, encoding="utf-8")
         print(f"wrote {target}  ({len(result.replacements)} renames)")
+        script = result.change_script
+        if script is not None and script.has_changes:
+            target = out / f"{vrf.replace('/', '_')}-change.txt"
+            target.write_text(script.text, encoding="utf-8")
+            print(f"wrote {target}  ({len(script.disruptive)} disruptive step(s))")
+            for note in script.notes:
+                print(f"      note: {note}")
 
     (out / "replacements.csv").write_text(
         to_csv([r for res in whole.results.values() for r in res.replacements]), encoding="utf-8")
@@ -107,6 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--dry-run", action="store_true", help="print renames, write nothing")
     run.add_argument("--diff", action="store_true", help="also write unified diffs")
     run.add_argument("--zip", action="store_true", help="also write a zip bundle")
+    run.add_argument("--redact", action="store_true",
+                     help="remove secrets (keys, passwords, communities) from every output")
     run.add_argument("-v", "--verbose", action="store_true")
     run.set_defaults(func=cmd_standardise)
 

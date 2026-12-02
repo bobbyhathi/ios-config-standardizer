@@ -37,6 +37,16 @@ rather than something you have to take on trust.
 - **NAT inference.** When the prefixes received from a partner differ from the
   prefixes advertised internally, addresses are being translated somewhere. The
   affected lists get a NAT component in their name.
+- **A change script to apply it.** IOS cannot rename an object, so for each
+  VRF the tool also writes the commands that do it on a live router: copy
+  each object under its new name, point everything at the copy, then remove
+  the old one. Routing policy is the same at every step. The steps that do
+  drop traffic (re-applying `tunnel protection`, replacing a NAT rule) are
+  marked `DISRUPTIVE` in the script.
+- **Secrets stay out of the output.** With `--redact`, and always in the web
+  app, pre-shared keys, passwords, SNMP communities and server keys are
+  removed before anything is processed, so no config, diff, script or report
+  contains them.
 - **Configurable everything.** No organisation name, site code or internal
   terminology is hardcoded. Set `org` and the prefixes; the scheme follows.
 
@@ -63,11 +73,17 @@ Preview renames without writing:
 iosstd standardise router.cfg --org ACME --dry-run --verbose
 ```
 
-Write out one standardised config per VRF, plus a CSV and JSON report:
+Write out one standardised config and one change script per VRF, plus a CSV
+and JSON report, with secrets removed:
 
 ```bash
-iosstd standardise router.cfg --org ACME --out ./standardised --diff --zip
+iosstd standardise router.cfg --org ACME --out ./standardised --diff --zip --redact
 ```
+
+`<VRF>.cfg` is the VRF's configuration with the new names, for review.
+`<VRF>-change.txt` is what you paste onto the router, after reading it. When
+`--rename-shared` is on, run the scripts in VRF order: an object shared
+between VRFs is created by the first script and removed by the last.
 
 Or use the UI:
 
@@ -96,6 +112,7 @@ a direction:
 | Prefix-list, inbound | `PL-<PARTNER>-TO-<ORG>` | `PL-FABRIKAM-TO-ACME` |
 | Prefix-list, outbound | `PL-<ORG>-TO-<PARTNER>` | `PL-ACME-TO-FABRIKAM` |
 | Prefix-list, translated | `PL-NAT-…` | `PL-NAT-ACME-TO-FABRIKAM` |
+| Prefix-list, default route | `PL-<PARTNER>-DEFAULT-ROUTE` | `PL-FABRIKAM-DEFAULT-ROUTE` |
 | Route-map, external in | `RM-<PARTNER>-TO-<ORG>-IN` | `RM-FABRIKAM-TO-ACME-IN` |
 | Route-map, internal in | `RM-<ORG>-TO-<PARTNER>-INT-IN` | `RM-ACME-TO-FABRIKAM-INT-IN` |
 | IKEv2 keyring | `IKE2-KEY-<PARTNER>` | `IKE2-KEY-FABRIKAM` |
@@ -115,6 +132,8 @@ src/iosstd/
   renaming.py      boundary-safe rename application
   conventions.py   all configurable naming, in one place
   exporters.py     CSV / JSON / YAML / diff / zip
+  changes.py       renames -> ordered IOS change script
+  redact.py        removes secrets before processing
   cli.py           command-line entry point
 app/streamlit_app.py
 ```
@@ -141,6 +160,12 @@ real configuration is included, and `.gitignore` refuses `*.cfg` outside
   transform-set / IKEv2 profile → keyring. Crypto maps (the older, non-VTI
   style) are not yet traced.
 - NAT inference is a heuristic based on differing prefix sets. Review the diff.
+- The per-VRF `.cfg` files are for review, not for loading onto a router: use
+  the change script for that.
+- VRF renames (case only) are not in the change script. Renaming a VRF
+  removes it from its interfaces, which deletes their IP addresses.
+- Redaction covers a list of known commands. A secret in a command not on
+  the list passes through, so check before sharing output.
 
 ## Licence
 

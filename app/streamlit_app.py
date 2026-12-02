@@ -99,6 +99,12 @@ def main() -> None:
         "Configuration files", type=["cfg", "txt", "conf", "log"], accept_multiple_files=True,
         help="A full router config, or a single VRF's config — both work.",
     )
+    st.caption(
+        ":material/lock: Secrets (pre-shared keys, passwords, SNMP communities and server "
+        "keys) are removed as soon as a file arrives, before anything is processed or shown, "
+        "so no output contains them. The file itself still reaches the server: for a real "
+        "device config, consider running the tool on your own machine."
+    )
 
     samples = example_configs()
 
@@ -131,7 +137,10 @@ def main() -> None:
         return
 
     for name, source in documents:
-        whole = standardize_whole_config(source, conventions, case_style, rename_shared)
+        # Always redact here: this app may be hosted, and every output (diffs,
+        # change scripts, downloads) would otherwise carry the keys.
+        whole = standardize_whole_config(source, conventions, case_style, rename_shared,
+                                         redact=True)
 
         st.header(name)
 
@@ -141,6 +150,11 @@ def main() -> None:
         columns[2].metric("Shared objects", len(whole.shared_objects))
         columns[3].metric(
             "NAT detected", sum(1 for r in whole.results.values() if r.nat_detected))
+
+        if whole.redactions:
+            with st.expander(f":material/lock: {len(whole.redactions)} secret(s) removed "
+                             f"before processing"):
+                st.table([{"Line": r.line, "Secret": r.what} for r in whole.redactions])
 
         if whole.shared_objects and not rename_shared:
             with st.expander(f"⚠️ {len(whole.shared_objects)} object(s) left unrenamed", expanded=True):
@@ -167,7 +181,7 @@ def main() -> None:
                 if result.replacements:
                     st.dataframe(
                         [r.as_row() for r in result.replacements],
-                        use_container_width=True, hide_index=True,
+                        hide_index=True,
                     )
                 else:
                     st.info("Nothing to rename in this VRF.")
@@ -181,10 +195,32 @@ def main() -> None:
                 with st.expander("Standardised configuration"):
                     st.code(result.config, language="text")
 
-                st.download_button(
-                    f"Download {vrf}.cfg", result.config, file_name=f"{vrf}.cfg",
-                    key=f"dl-{name}-{vrf}",
-                )
+                script = result.change_script
+                if script is not None and script.has_changes:
+                    label = "Change script for the router"
+                    if script.disruptive:
+                        label += f" ({len(script.disruptive)} disruptive step(s))"
+                    with st.expander(label):
+                        st.caption(
+                            "IOS cannot rename objects. This copies each one under its new "
+                            "name, points everything at the copy, then removes the old one."
+                        )
+                        for step in script.disruptive:
+                            st.warning(step, icon=":material/warning:")
+                        for note in script.notes:
+                            st.info(note, icon=":material/edit_note:")
+                        st.code(script.text, language="text")
+
+                with st.container(horizontal=True):
+                    st.download_button(
+                        f"Download {vrf}.cfg", result.config, file_name=f"{vrf}.cfg",
+                        key=f"dl-{name}-{vrf}",
+                    )
+                    if script is not None and script.has_changes:
+                        st.download_button(
+                            f"Download {vrf}-change.txt", script.text,
+                            file_name=f"{vrf}-change.txt", key=f"dl-change-{name}-{vrf}",
+                        )
 
         st.divider()
         exports = st.columns(3)

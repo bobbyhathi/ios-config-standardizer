@@ -230,3 +230,118 @@ def test_global_table_tunnels_are_reported(front_door_config):
 def test_whole_config_warns_about_global_table_tunnels(front_door_config):
     whole = standardize_whole_config(front_door_config, NamingConventions(org="ACME"))
     assert any("global routing table" in w for w in whole.warnings)
+
+
+# ---- naming safety ----------------------------------------------------
+#
+# Regression tests for three ways a rename could change routing or misname
+# objects: a VRF whose name starts another VRF's name, kinds that share a
+# name, and two VRFs given the same name for different objects.
+
+def test_vrf_name_that_prefixes_another_does_not_claim_its_config():
+    config = (
+        "vrf definition CUST\n!\nvrf definition CUST-B\n!\n"
+        "interface Tunnel1\n vrf forwarding CUST-B\n tunnel protection ipsec profile prof-b\n!\n"
+        "crypto ipsec profile prof-b\n set transform-set ts-b\n!\n"
+        "ip route vrf CUST-B 10.0.0.0 255.0.0.0 192.0.2.1\n"
+    )
+    slices, shared, _ = slice_by_vrf(config)
+    cust = next(s for s in slices if s.vrf_name == "CUST")
+    assert "Tunnel1" not in cust.config
+    assert "ip route" not in cust.config
+    assert cust.referenced == {}
+    assert shared == []
+
+
+_SAME_NAME_CONFIG = (
+    "vrf definition VTI-VRF-NW\n!\n"
+    "router bgp 65000\n address-family ipv4 vrf VTI-VRF-NW\n"
+    "  neighbor 10.0.0.2 remote-as 64500\n  neighbor 10.0.0.2 route-map NW-IN in\n"
+    " exit-address-family\n!\n"
+    "route-map NW-IN permit 10\n match ip address prefix-list NW-IN\n!\n"
+    "ip prefix-list NW-IN seq 5 permit 203.0.113.0/24\n"
+)
+
+
+def test_route_map_and_prefix_list_with_one_name_are_renamed_separately():
+    whole = standardize_whole_config(_SAME_NAME_CONFIG, NamingConventions(org="ACME"))
+    result = whole.results["VTI-VRF-NW"]
+    assert result.typed_rename_map == {
+        ("Prefix List", "NW-IN"): "PL-NW-TO-ACME",
+        ("Route Map", "NW-IN"): "RM-NW-TO-ACME-IN",
+    }
+    assert "route-map RM-NW-TO-ACME-IN permit 10" in result.config
+    assert "match ip address prefix-list PL-NW-TO-ACME" in result.config
+    assert "neighbor 10.0.0.2 route-map RM-NW-TO-ACME-IN in" in result.config
+
+
+def test_protecting_one_kind_leaves_the_other_kind_renameable():
+    result = standardize_config(_SAME_NAME_CONFIG, NamingConventions(org="ACME"),
+                                protected={("Prefix List", "NW-IN")})
+    assert result.typed_rename_map == {("Route Map", "NW-IN"): "RM-NW-TO-ACME-IN"}
+    assert "match ip address prefix-list NW-IN" in result.config
+
+
+def test_renames_touch_only_object_references():
+    config = (
+        "vrf definition VTI-VRF-FAB\n!\n"
+        "crypto ikev2 keyring FAB\n peer FAB\n  address 198.51.100.1\n!\n"
+        "interface Tunnel5\n description link to FAB\n vrf forwarding VTI-VRF-FAB\n"
+        " tunnel protection ipsec profile p\n!\n"
+        "crypto ipsec profile p\n set ikev2-profile ip1\n!\n"
+        "crypto ikev2 profile ip1\n keyring local FAB\n"
+    )
+    out = standardize_config(config, NamingConventions(org="ACME")).config
+    assert "crypto ikev2 keyring IKE2-KEY-FAB" in out
+    assert "keyring local IKE2-KEY-FAB" in out
+    assert " peer FAB\n" in out
+    assert "description link to FAB" in out
+
+
+def test_names_are_unique_across_the_router():
+    config = (
+        "vrf definition VTI-VRF-A\n!\nvrf definition VTI-VRF-B\n!\n"
+        "router bgp 65000\n"
+        " address-family ipv4 vrf VTI-VRF-A\n"
+        "  neighbor 10.0.0.2 remote-as 64500\n  neighbor 10.0.0.2 route-map a-out out\n"
+        " exit-address-family\n !\n"
+        " address-family ipv4 vrf VTI-VRF-B\n"
+        "  neighbor 10.1.0.2 remote-as 64501\n  neighbor 10.1.0.2 route-map b-out out\n"
+        " exit-address-family\n!\n"
+        "route-map a-out permit 10\n match ip address prefix-list a-default\n!\n"
+        "route-map b-out permit 10\n match ip address prefix-list b-default\n!\n"
+        "ip prefix-list a-default seq 5 permit 0.0.0.0/0\n"
+        "ip prefix-list b-default seq 5 permit 0.0.0.0/0\n"
+        "ip prefix-list b-default seq 10 permit 10.99.0.0/16\n"
+    )
+    whole = standardize_whole_config(config, NamingConventions(org="ACME"))
+    new_names = [(r.kind, r.new) for res in whole.results.values() for r in res.replacements]
+    assert len(new_names) == len(set(new_names))
+    assert whole.results["VTI-VRF-A"].rename_map["a-default"] == "PL-A-DEFAULT-ROUTE"
+    assert whole.results["VTI-VRF-B"].rename_map["b-default"] == "PL-B-DEFAULT-ROUTE"
+
+
+def test_new_name_never_reuses_an_existing_name():
+    # PL-NW-TO-ACME already exists and is not part of the VRF, so the list
+    # that would be given that name must get another.
+    config = _SAME_NAME_CONFIG + "ip prefix-list PL-NW-TO-ACME seq 5 permit 198.51.100.0/24\n"
+    whole = standardize_whole_config(config, NamingConventions(org="ACME"))
+    renames = whole.results["VTI-VRF-NW"].typed_rename_map
+    assert renames[("Prefix List", "NW-IN")] == "PL-NW-TO-ACME-2"
+
+
+def test_forced_shared_rename_gives_one_name_in_every_vrf(multi_vrf_config):
+    whole = standardize_whole_config(multi_vrf_config, NamingConventions(org="ACME"),
+                                     rename_shared=True)
+    chosen = {r.rename_map["our-advertised-ranges"] for r in whole.results.values()
+              if "our-advertised-ranges" in r.rename_map}
+    assert len(chosen) == 1
+
+
+def test_rerun_on_standardised_config_changes_nothing(multi_vrf_config):
+    conventions = NamingConventions(org="ACME")
+    first = standardize_whole_config(multi_vrf_config, conventions)
+    shared = {(s.kind, s.name) for s in first.shared_objects}
+    for vrf, result in first.results.items():
+        again = standardize_config(result.config, conventions, vrf_name=vrf, protected=shared)
+        assert again.replacements == []
