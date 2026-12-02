@@ -345,3 +345,25 @@ def test_rerun_on_standardised_config_changes_nothing(multi_vrf_config):
     for vrf, result in first.results.items():
         again = standardize_config(result.config, conventions, vrf_name=vrf, protected=shared)
         assert again.replacements == []
+
+
+def test_slice_keeps_the_bgp_process_header(multi_vrf_config):
+    # A bare 'router bgp' is not valid IOS: the AS number has to come along.
+    slices, _, _ = slice_by_vrf(multi_vrf_config)
+    for piece in slices:
+        lines = piece.config.splitlines()
+        assert "router bgp" not in lines
+        assert "router bgp 65000" in lines
+
+
+def test_ipv4_and_ipv6_families_share_one_process_header():
+    config = (
+        "vrf definition RED\n!\n"
+        "router bgp 65000\n"
+        " address-family ipv4 vrf RED\n  neighbor 10.0.0.2 remote-as 64500\n exit-address-family\n !\n"
+        " address-family ipv6 vrf RED\n  neighbor 2001:db8::2 remote-as 64500\n exit-address-family\n!\n"
+    )
+    slices, _, _ = slice_by_vrf(config)
+    text = slices[0].config
+    assert text.count("router bgp 65000") == 1
+    assert text.index("address-family ipv4 vrf RED") < text.index("address-family ipv6 vrf RED")
