@@ -37,6 +37,13 @@ REFERENCE_PATTERNS: Dict[str, Tuple[str, ...]] = {
         r'\bmatch\s+ip\s+address\s+(?!prefix-list)(\S+)',
         r'\baccess-group\s+(\S+)\s+(?:in|out)\b',
     ),
+    # The same commands name standard and extended ACLs alike; whichever kind
+    # is defined under that name is the one followed.
+    "Standard ACL": (
+        r'\bip\s+nat\s+inside\s+source\s+list\s+(\S+)',
+        r'\bmatch\s+ip\s+address\s+(?!prefix-list)(\S+)',
+        r'\baccess-group\s+(\S+)\s+(?:in|out)\b',
+    ),
     "NAT Pool": (
         r'\bip\s+nat\s+inside\s+source\s+(?:list|route-map)\s+\S+\s+pool\s+(\S+)',
     ),
@@ -79,13 +86,14 @@ RENAMED_KINDS = frozenset({
 
 # Kinds whose names are plain numbers. For other kinds a bare number in a
 # reference is a sequence number or a count, not a name.
-NUMBERED_KINDS = {"Extended ACL", "Track", "IP SLA", "IKEv2 Proposal"}
+NUMBERED_KINDS = {"Extended ACL", "Standard ACL", "Track", "IP SLA", "IKEv2 Proposal"}
 
 # Definition patterns: kind -> regex matching the block header that defines it.
 DEFINITION_PATTERNS: Dict[str, str] = {
     "Route Map": r'^route-map\s+(\S+)\s+(?:permit|deny)',
     "Prefix List": r'^ip\s+prefix-list\s+(\S+)\s',
     "Extended ACL": r'^ip\s+access-list\s+extended\s+(\S+)',
+    "Standard ACL": r'^ip\s+access-list\s+standard\s+(\S+)',
     "NAT Pool": r'^ip\s+nat\s+pool\s+(\S+)',
     "IPSec Profile": r'^crypto\s+ipsec\s+profile\s+(\S+)',
     "IKEv2 Profile": r'^crypto\s+ikev2\s+profile\s+(\S+)',
@@ -341,6 +349,12 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
                   if any(_policy_matches(block, fvrf, local) for fvrf, local in contexts[vrf])]
         for vrf in served or _matched_fvrf(block, vrfs):
             claim(vrf, "IKEv2 Policy", position)
+
+    # The kinds carried but not renamed are reported only where the config
+    # defines them: an ACL name in a NAT rule is looked for as both a standard
+    # and an extended ACL, and only one of them exists.
+    object_owners = {key: owners for key, owners in object_owners.items()
+                     if key[0] in RENAMED_KINDS or key in definitions}
 
     shared: List[SharedObject] = [
         SharedObject(name=name, kind=kind, vrfs=sorted(owners))
