@@ -32,7 +32,7 @@ from .models import (
 from .changes import build_change_script
 from .redact import redact_secrets
 from .renaming import apply_renames, unique_name
-from .slicing import slice_by_vrf, global_table_tunnels
+from .slicing import RENAMED_KINDS, global_table_tunnels, slice_by_vrf
 
 
 # A protected object: (kind, name), or a bare name meaning every kind.
@@ -282,6 +282,8 @@ def standardize_whole_config(
         config, redactions = redact_secrets(config)
 
     slices, shared, global_config = slice_by_vrf(config)
+    # Only what this tool would rename is worth reporting as "left unrenamed".
+    shared = [item for item in shared if item.kind in RENAMED_KINDS]
     protected: Set[ProtectedKey] = set() if rename_shared else {(s.kind, s.name) for s in shared}
 
     # One namespace for the whole router: a name given in one VRF is taken
