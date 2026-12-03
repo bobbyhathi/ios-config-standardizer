@@ -251,3 +251,29 @@ ip nat inside source list ACL-3 interface GigabitEthernet0/0 vrf RED overload
     red = slices["RED"]
     assert red.referenced["NAT Pool"] == {"POOL-1", "POOL-2"}
     assert "ip nat inside source list ACL-3 interface GigabitEthernet0/0 vrf RED overload" in red.config
+
+
+# ---- standard ACLs ---------------------------------------------------------
+
+def test_standard_acl_named_by_a_nat_rule_is_carried():
+    config = """vrf definition VTI-VRF-RED
+ rd 65000:1
+!
+ip access-list standard ACL-RED-NAT
+ 10 permit 192.0.2.0 0.0.0.255
+!
+ip access-list extended red-nat-ext
+ 10 permit ip 192.0.2.0 0.0.0.255 any
+!
+ip nat inside source list ACL-RED-NAT interface GigabitEthernet0/0 vrf VTI-VRF-RED overload
+ip nat inside source list red-nat-ext interface GigabitEthernet0/1 vrf VTI-VRF-RED overload
+"""
+    slices, _, global_config = _slices(config)
+    red = slices["VTI-VRF-RED"]
+    assert "ip access-list standard ACL-RED-NAT\n 10 permit 192.0.2.0 0.0.0.255" in red.config
+    assert red.referenced["Standard ACL"] == {"ACL-RED-NAT"}
+    assert "ACL-RED-NAT" not in global_config
+    # The standardiser renames extended ACLs only.
+    whole = standardize_whole_config(config, NamingConventions(org="ACME"))
+    renamed = {r.original for r in whole.results["VTI-VRF-RED"].replacements}
+    assert "red-nat-ext" in renamed and "ACL-RED-NAT" not in renamed
