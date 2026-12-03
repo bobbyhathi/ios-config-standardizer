@@ -52,7 +52,34 @@ REFERENCE_PATTERNS: Dict[str, Tuple[str, ...]] = {
     "IKEv2 Keyring": (
         r'\bkeyring\s+local\s+(\S+)',
     ),
+    # Policies are not named by anything: they are matched to tunnels by
+    # front-door VRF and local address (see _policy_owners). Their proposals
+    # are named, and follow from them.
+    "IKEv2 Proposal": (
+        r'(?m)^\s+proposal\s+([^\n]+)',
+    ),
+    # A static route, tunnel or HSRP group tracks an object, which watches an
+    # IP SLA operation (or, in a track list, other tracked objects).
+    "Track": (
+        r'\btrack\s+(\d+)\b',
+        r'(?m)^\s+object\s+(\d+)\b',
+    ),
+    "IP SLA": (
+        r'\bip\s+sla\s+(\d+)\b',
+    ),
 }
+
+# The kinds the standardiser renames. Slices also carry IKEv2 policies and
+# proposals, tracks and IP SLAs, so that a VRF's config is complete, but
+# their names are left as they are.
+RENAMED_KINDS = frozenset({
+    "Route Map", "Prefix List", "Extended ACL", "NAT Pool",
+    "IPSec Profile", "IKEv2 Profile", "Transform Set", "IKEv2 Keyring",
+})
+
+# Kinds whose names are plain numbers. For other kinds a bare number in a
+# reference is a sequence number or a count, not a name.
+NUMBERED_KINDS = {"Extended ACL", "Track", "IP SLA", "IKEv2 Proposal"}
 
 # Definition patterns: kind -> regex matching the block header that defines it.
 DEFINITION_PATTERNS: Dict[str, str] = {
@@ -64,6 +91,11 @@ DEFINITION_PATTERNS: Dict[str, str] = {
     "IKEv2 Profile": r'^crypto\s+ikev2\s+profile\s+(\S+)',
     "Transform Set": r'^crypto\s+ipsec\s+transform-set\s+(\S+)',
     "IKEv2 Keyring": r'^crypto\s+ikev2\s+keyring\s+(\S+)',
+    "IKEv2 Policy": r'^crypto\s+ikev2\s+policy\s+(\S+)',
+    "IKEv2 Proposal": r'^crypto\s+ikev2\s+proposal\s+(\S+)',
+    "Track": r'^track\s+(\d+)\b',
+    # The operation and its schedule are separate top-level commands.
+    "IP SLA": r'^ip\s+sla\s+(?:schedule\s+)?(\d+)\b',
 }
 
 
@@ -88,7 +120,7 @@ def _extract_references(text: str) -> Dict[str, Set[str]]:
                 value = match if isinstance(match, str) else match[0]
                 # A match line can name several prefix-lists at once.
                 for token in value.split():
-                    if token and not token.isdigit() or kind == "Extended ACL":
+                    if token and (not token.isdigit() or kind in NUMBERED_KINDS):
                         found.add(token)
         if found:
             refs[kind] = found
@@ -161,6 +193,58 @@ def _global_table_tunnels(blocks: List[ConfigBlock]) -> List[str]:
     return orphans
 
 
+def _interface_addresses(blocks: List[ConfigBlock]) -> Dict[str, str]:
+    """Map an interface name to its primary IPv4 address."""
+    addresses: Dict[str, str] = {}
+    for block in blocks:
+        if not block.starts_with("interface"):
+            continue
+        match = re.search(r'^\s+ip\s+address\s+(\d+\.\d+\.\d+\.\d+)\s+\S+\s*$',
+                          block.text, re.IGNORECASE | re.MULTILINE)
+        if match:
+            addresses[block.header.split()[-1].lower()] = match.group(1)
+    return addresses
+
+
+def _tunnel_ike_context(block: ConfigBlock, addresses: Dict[str, str]) -> Tuple[str, str]:
+    """``(front-door VRF, local address)`` IKE uses for a tunnel interface.
+
+    The front-door VRF is ``tunnel vrf``, or "" for the global table. The
+    local address is ``tunnel source``, looked up when it names an interface;
+    "" when it cannot be worked out.
+    """
+    fvrf = re.search(r'^\s+tunnel\s+vrf\s+(\S+)', block.text, re.IGNORECASE | re.MULTILINE)
+    source = re.search(r'^\s+tunnel\s+source\s+(\S+)', block.text, re.IGNORECASE | re.MULTILINE)
+    local = ""
+    if source:
+        value = source.group(1)
+        local = value if re.match(r'^\d+\.\d+\.\d+\.\d+$', value) else addresses.get(value.lower(), "")
+    return (fvrf.group(1) if fvrf else ""), local
+
+
+def _policy_matches(policy: ConfigBlock, fvrf: str, local: str) -> bool:
+    """Whether IOS would consider this IKEv2 policy for a tunnel.
+
+    A policy with no ``match fvrf`` applies to the global table only; with no
+    ``match address local`` it applies to any local address.
+    """
+    fvrfs = re.findall(r'^\s+match\s+fvrf\s+(\S+)', policy.text, re.IGNORECASE | re.MULTILINE)
+    locals_ = re.findall(r'^\s+match\s+address\s+local\s+(\S+)', policy.text,
+                         re.IGNORECASE | re.MULTILINE)
+    if fvrfs:
+        if "any" not in (f.lower() for f in fvrfs) and fvrf not in fvrfs:
+            return False
+    elif fvrf:
+        return False
+    return not locals_ or local in locals_
+
+
+def _matched_fvrf(block: ConfigBlock, vrfs: List[str]) -> List[str]:
+    """The VRFs a crypto block names with ``match fvrf`` (``any`` excluded)."""
+    named = re.findall(r'^\s+match\s+fvrf\s+(\S+)', block.text, re.IGNORECASE | re.MULTILINE)
+    return [v for v in named if v in vrfs]
+
+
 def _bgp_address_family(blocks: List[ConfigBlock], vrf: str) -> List[Tuple[str, ConfigBlock]]:
     """The ``address-family ipv4 vrf <vrf>`` sections of any BGP process.
 
@@ -196,25 +280,20 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
     owned: Dict[str, Set[int]] = {}
     object_owners: Dict[Tuple[str, str], Set[str]] = {}
     extra_sections: Dict[str, List[Tuple[str, ConfigBlock]]] = {}
+    seen_refs: Dict[str, Set[Tuple[str, str]]] = {}
 
-    for vrf in vrfs:
-        collected: Set[int] = set(_seed_blocks(blocks, vrf))
-        sections = _bgp_address_family(blocks, vrf)
-        extra_sections[vrf] = sections
-
-        # Walk references outwards until the set stops growing.
-        pending = "\n".join(blocks[i].text for i in collected)
-        pending += "\n" + "\n".join(s.text for _, s in sections)
-        seen_refs: Set[Tuple[str, str]] = set()
-
+    def walk(vrf: str, pending: str) -> None:
+        """Follow references from ``pending`` until the VRF's set stops growing."""
+        collected = owned[vrf]
+        seen = seen_refs[vrf]
         while pending:
             new_text: List[str] = []
             for kind, names in _extract_references(pending).items():
                 for name in names:
                     key = (kind, name)
-                    if key in seen_refs:
+                    if key in seen:
                         continue
-                    seen_refs.add(key)
+                    seen.add(key)
                     object_owners.setdefault(key, set()).add(vrf)
                     for position in definitions.get(key, []):
                         if position not in collected:
@@ -222,7 +301,46 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
                             new_text.append(blocks[position].text)
             pending = "\n".join(new_text)
 
-        owned[vrf] = collected
+    def claim(vrf: str, kind: str, position: int) -> None:
+        """Give a VRF a block that nothing names, and follow what it names."""
+        object_owners.setdefault((kind, blocks[position].header.split()[3]), set()).add(vrf)
+        if position not in owned[vrf]:
+            owned[vrf].add(position)
+            walk(vrf, blocks[position].text)
+
+    for vrf in vrfs:
+        owned[vrf] = set(_seed_blocks(blocks, vrf))
+        seen_refs[vrf] = set()
+        sections = _bgp_address_family(blocks, vrf)
+        extra_sections[vrf] = sections
+        walk(vrf, "\n".join(blocks[i].text for i in owned[vrf])
+             + "\n" + "\n".join(s.text for _, s in sections))
+
+    # An IKEv2 profile no tunnel reaches (one used by a crypto map, say)
+    # belongs to the front-door VRF it matches, if that VRF is on this box.
+    for position, block in enumerate(blocks):
+        if block.starts_with("crypto ikev2 profile") and len(block.header.split()) > 3:
+            if ("IKEv2 Profile", block.header.split()[3]) not in object_owners:
+                for vrf in _matched_fvrf(block, vrfs):
+                    claim(vrf, "IKEv2 Profile", position)
+
+    # IKEv2 policies are chosen by front-door VRF and local address, so they
+    # belong to every VRF whose tunnels they would serve, which makes a policy
+    # in the global table shared by every VRF that tunnels over it. A policy
+    # serving no VRF's tunnel goes to the front-door VRF it matches, as above.
+    addresses = _interface_addresses(blocks)
+    contexts = {
+        vrf: {_tunnel_ike_context(blocks[i], addresses) for i in owned[vrf]
+              if blocks[i].starts_with("interface tunnel")}
+        for vrf in vrfs
+    }
+    for position, block in enumerate(blocks):
+        if not block.starts_with("crypto ikev2 policy") or len(block.header.split()) < 4:
+            continue
+        served = [vrf for vrf in vrfs
+                  if any(_policy_matches(block, fvrf, local) for fvrf, local in contexts[vrf])]
+        for vrf in served or _matched_fvrf(block, vrfs):
+            claim(vrf, "IKEv2 Policy", position)
 
     shared: List[SharedObject] = [
         SharedObject(name=name, kind=kind, vrfs=sorted(owners))
@@ -270,9 +388,10 @@ def slice_by_vrf(config: str, include_shared: bool = True) -> Tuple[List[VrfSlic
         for kind, name in sorted(shared_keys):
             if vrf in object_owners.get((kind, name), set()):
                 others = [v for v in object_owners[(kind, name)] if v != vrf]
+                note = (" — left unrenamed to avoid breaking them."
+                        if kind in RENAMED_KINDS else ".")
                 warnings.append(
-                    f"{kind} '{name}' is also used by {', '.join(sorted(others))} "
-                    f"— left unrenamed to avoid breaking them."
+                    f"{kind} '{name}' is also used by {', '.join(sorted(others))}{note}"
                 )
 
         carries = sorted(owner for owner, carriers in transport.items() if vrf in carriers)
