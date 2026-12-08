@@ -25,8 +25,12 @@ rather than something you have to take on trust.
 - **Whole-config input.** Hand it a full router configuration. It discovers
   every VRF and cuts the config into per-VRF slices by walking references
   outwards — VRF definition, interfaces, BGP address-family, static routes and
-  NAT, then the route-maps, prefix-lists, ACLs and the whole crypto chain those
-  reach.
+  NAT, then the route-maps, prefix-lists, ACLs (extended and standard), NAT
+  pools, tracks and IP SLA operations, and the whole crypto chain those
+  reach. IKEv2 policies (and their proposals) go to every VRF whose tunnels
+  IOS would use them for, matched by front-door VRF and local address, as
+  IOS does; an IKEv2 profile no tunnel reaches goes to the VRF its
+  `match fvrf` names.
 - **Shared-object safety.** Objects reachable from more than one VRF are
   reported and left alone. Renaming a prefix-list to suit one partner silently
   changes the other VRFs that use it; the tool refuses by default and tells you
@@ -157,8 +161,13 @@ real configuration is included, and `.gitignore` refuses `*.cfg` outside
 - IOS and IOS-XE syntax. IOS-XR and NX-OS are not parsed.
 - VRF names themselves are only case-normalised, not restructured.
 - The crypto chain is followed through `tunnel protection` → IPSec profile →
-  transform-set / IKEv2 profile → keyring. Crypto maps (the older, non-VTI
-  style) are not yet traced.
+  transform-set / IKEv2 profile → keyring, plus the IKEv2 policies and
+  proposals that serve each tunnel. Crypto maps (the older, non-VTI style)
+  are not yet traced.
+- Tracks, IP SLAs, standard ACLs and IKEv2 policies and proposals are
+  carried in the slices so each VRF's config is complete, but are not
+  renamed: the naming scheme covers route-maps, prefix-lists, extended ACLs,
+  NAT pools and the IPsec/IKEv2 profiles, transform-sets and keyrings.
 - NAT inference is a heuristic based on differing prefix sets. Review the diff.
 - The per-VRF `.cfg` files are for review, not for loading onto a router: use
   the change script for that.
